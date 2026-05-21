@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Particle Swarm</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; overflow: hidden; }
+  canvas { display: block; }
+  #info {
+    position: fixed;
+    bottom: 16px;
+    left: 50%;
+    transform: translateX(-50%);
+    color: rgba(255,255,255,0.3);
+    font: 13px/1 monospace;
+    letter-spacing: 0.1em;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="info">move mouse to guide the swarm &nbsp;·&nbsp; click to scatter</div>
+<script>
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+let W, H;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ── PSO parameters ──────────────────────────────────────────────
+const N = 1000;
+const INERTIA   = 0.72;
+const C_PERSONAL = 0.8;
+const C_SOCIAL   = 1.4;
+const MAX_SPEED  = 6;
+const TRAIL      = 0.18;   // alpha of clear each frame (lower = longer trails)
+
+// ── Attractor targets ────────────────────────────────────────────
+let targets = Array.from({ length: 5 }, () => ({
+  x: Math.random() * window.innerWidth,
+  y: Math.random() * window.innerHeight,
+  vx: (Math.random() - 0.5) * 1.2,
+  vy: (Math.random() - 0.5) * 1.2,
+  angle: Math.random() * Math.PI * 2,
+  speed: 0.6 + Math.random() * 0.8,
+}));
+
+let mouse = { x: W / 2, y: H / 2, active: false };
+window.addEventListener('mousemove', e => { mouse.x = e.clientX; mouse.y = e.clientY; mouse.active = true; });
+window.addEventListener('touchmove', e => {
+  mouse.x = e.touches[0].clientX; mouse.y = e.touches[0].clientY; mouse.active = true;
+}, { passive: true });
+
+let scattered = false;
+window.addEventListener('click', () => { scattered = !scattered; });
+window.addEventListener('touchstart', () => { scattered = !scattered; }, { passive: true });
+
+// ── Particle pool ─────────────────────────────────────────────────
+const px  = new Float32Array(N);
+const py  = new Float32Array(N);
+const pvx = new Float32Array(N);
+const pvy = new Float32Array(N);
+const bx  = new Float32Array(N);  // personal best x
+const by  = new Float32Array(N);  // personal best y
+const bf  = new Float32Array(N);  // personal best fitness (dist² to global best)
+
+// Hue per particle for color variety
+const hue = new Float32Array(N);
+
+// Global best
+let gbx = W / 2, gby = H / 2;
+
+for (let i = 0; i < N; i++) {
+  px[i] = Math.random() * W;
+  py[i] = Math.random() * H;
+  pvx[i] = (Math.random() - 0.5) * 4;
+  pvy[i] = (Math.random() - 0.5) * 4;
+  bx[i] = px[i];
+  by[i] = py[i];
+  bf[i] = Infinity;
+  hue[i] = Math.random() * 360;
+}
+
+// ── Offscreen glow layer ──────────────────────────────────────────
+const glow = document.createElement('canvas');
+const gctx = glow.getContext('2d');
+function resizeGlow() { glow.width = W; glow.height = H; }
+resizeGlow();
+window.addEventListener('resize', resizeGlow);
+
+// ── Color helper ─────────────────────────────────────────────────
+function speedColor(i, speed, alpha) {
+  const t = Math.min(speed / MAX_SPEED, 1);
+  // slow = deep blue/violet, fast = cyan/white
+  const h = (hue[i] + t * 60) % 360;
+  const s = 80 + t * 20;
+  const l = 40 + t * 45;
+  return `hsla(${h|0},${s|0}%,${l|0}%,${alpha})`;
+}
+
+// ── Animation ────────────────────────────────────────────────────
+let frame = 0;
+let activeTarget = 0;
+
+function tick() {
+  frame++;
+
+  // Move floating targets
+  for (let t of targets) {
+    t.angle += 0.008;
+    t.x += Math.cos(t.angle) * t.speed;
+    t.y += Math.sin(t.angle * 1.3) * t.speed;
+    // Bounce
+    if (t.x < 0)  { t.x = 0;  t.vx *= -1; }
+    if (t.x > W)  { t.x = W;  t.vx *= -1; }
+    if (t.y < 0)  { t.y = 0;  t.vy *= -1; }
+    if (t.y > H)  { t.y = H;  t.vy *= -1; }
+  }
+
+  // Cycle dominant attractor slowly
+  if (frame % 180 === 0) activeTarget = (activeTarget + 1) % targets.length;
+
+  // Determine global best (attractor)
+  let gwx, gwy;
+  if (mouse.active) {
+    gwx = mouse.x;
+    gwy = mouse.y;
+  } else {
+    gwx = targets[activeTarget].x;
+    gwy = targets[activeTarget].y;
+  }
+
+  // Blend secondary targets into global best position
+  for (let t = 0; t < targets.length; t++) {
+    if (t === activeTarget) continue;
+    const w = 0.08;
+    gwx += targets[t].x * w;
+    gwy += targets[t].y * w;
+  }
+
+  // ── Fade trail ────────────────────────────────────────────────
+  ctx.fillStyle = `rgba(0,0,0,${TRAIL})`;
+  ctx.fillRect(0, 0, W, H);
+
+  // ── Update particles ──────────────────────────────────────────
+  for (let i = 0; i < N; i++) {
+    const r1x = Math.random(), r1y = Math.random();
+    const r2x = Math.random(), r2y = Math.random();
+
+    if (scattered) {
+      // Scatter: flee from center
+      const cx = W / 2, cy = H / 2;
+      const dx = px[i] - cx, dy = py[i] - cy;
+      const d = Math.sqrt(dx*dx + dy*dy) + 1;
+      pvx[i] += (dx / d) * 0.5;
+      pvy[i] += (dy / d) * 0.5;
+    } else {
+      // PSO velocity update
+      pvx[i] = INERTIA * pvx[i]
+             + C_PERSONAL * r1x * (bx[i] - px[i])
+             + C_SOCIAL   * r2x * (gwx   - px[i]);
+      pvy[i] = INERTIA * pvy[i]
+             + C_PERSONAL * r1y * (by[i] - py[i])
+             + C_SOCIAL   * r2y * (gwy   - py[i]);
+    }
+
+    // Speed cap
+    const spd = Math.sqrt(pvx[i]*pvx[i] + pvy[i]*pvy[i]);
+    if (spd > MAX_SPEED) {
+      pvx[i] = (pvx[i] / spd) * MAX_SPEED;
+      pvy[i] = (pvy[i] / spd) * MAX_SPEED;
+    }
+
+    px[i] += pvx[i];
+    py[i] += pvy[i];
+
+    // Wrap around edges
+    if (px[i] < 0)  px[i] += W;
+    if (px[i] > W)  px[i] -= W;
+    if (py[i] < 0)  py[i] += H;
+    if (py[i] > H)  py[i] -= H;
+
+    // Update personal best
+    const fd = (px[i]-gwx)**2 + (py[i]-gwy)**2;
+    if (fd < bf[i]) { bf[i] = fd; bx[i] = px[i]; by[i] = py[i]; }
+
+    // ── Draw particle ─────────────────────────────────────────
+    const s = spd;
+    const alpha = 0.55 + Math.min(s / MAX_SPEED, 1) * 0.45;
+    const radius = 1 + (s / MAX_SPEED) * 1.5;
+
+    ctx.beginPath();
+    ctx.arc(px[i], py[i], radius, 0, 6.2832);
+    ctx.fillStyle = speedColor(i, s, alpha);
+    ctx.fill();
+  }
+
+  // ── Glow layer (bloom) ────────────────────────────────────────
+  // Draw a blurred copy of the canvas to create bloom
+  if (frame % 2 === 0) {  // every other frame for performance
+    gctx.clearRect(0, 0, W, H);
+    gctx.drawImage(canvas, 0, 0);
+
+    ctx.save();
+    ctx.filter = 'blur(6px)';
+    ctx.globalCompositeOperation = 'screen';
+    ctx.globalAlpha = 0.25;
+    ctx.drawImage(glow, 0, 0);
+    ctx.restore();
+  }
+
+  // ── Attractor rings ───────────────────────────────────────────
+  for (let ti = 0; ti < targets.length; ti++) {
+    const t = targets[ti];
+    const isMain = ti === activeTarget && !mouse.active;
+    const pulse = 0.5 + 0.5 * Math.sin(frame * 0.06 + ti);
+    ctx.beginPath();
+    ctx.arc(t.x, t.y, isMain ? 6 + pulse * 4 : 3, 0, 6.2832);
+    ctx.strokeStyle = isMain
+      ? `hsla(180,100%,70%,${0.4 + pulse * 0.5})`
+      : `hsla(280,80%,70%,0.2)`;
+    ctx.lineWidth = isMain ? 1.5 : 1;
+    ctx.stroke();
+  }
+
+  // Mouse attractor ring
+  if (mouse.active) {
+    const pulse = 0.5 + 0.5 * Math.sin(frame * 0.1);
+    ctx.beginPath();
+    ctx.arc(mouse.x, mouse.y, 8 + pulse * 6, 0, 6.2832);
+    ctx.strokeStyle = `hsla(60,100%,80%,${0.3 + pulse * 0.5})`;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  requestAnimationFrame(tick);
+}
+
+tick();
+</script>
+</body>
+</html>
