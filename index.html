@@ -2,249 +2,328 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Particle Swarm</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Particle Swarm — WOW</title>
 <style>
   * { margin: 0; padding: 0; box-sizing: border-box; }
-  body { background: #000; overflow: hidden; }
+  html, body { background: #000; overflow: hidden; height: 100%; touch-action: none; }
   canvas { display: block; }
   #info {
     position: fixed;
-    bottom: 16px;
+    bottom: max(16px, env(safe-area-inset-bottom));
     left: 50%;
     transform: translateX(-50%);
-    color: rgba(255,255,255,0.3);
-    font: 13px/1 monospace;
-    letter-spacing: 0.1em;
+    color: rgba(255,255,255,0.35);
+    font: 12px/1.5 monospace;
+    letter-spacing: 0.12em;
+    text-align: center;
     pointer-events: none;
+    transition: opacity 1s;
+    white-space: nowrap;
   }
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="info">move mouse to guide the swarm &nbsp;·&nbsp; click to scatter</div>
+<div id="info">tap = volgende vorm · sleep = zwerm sturen</div>
 <script>
+'use strict';
 const canvas = document.getElementById('c');
 const ctx = canvas.getContext('2d');
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
 
 let W, H;
 function resize() {
-  W = canvas.width = window.innerWidth;
-  H = canvas.height = window.innerHeight;
+  W = window.innerWidth;
+  H = window.innerHeight;
+  canvas.width = W * DPR;
+  canvas.height = H * DPR;
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  buildShapes();
+}
+
+// ── Config ───────────────────────────────────────────────────────
+const IS_MOBILE = /Mobi|Android/i.test(navigator.userAgent);
+const N = IS_MOBILE ? 1000 : 1600;
+const MORPH_TIME = 420;      // frames per shape
+const EXPLODE_TIME = 70;
+
+// ── Particles ────────────────────────────────────────────────────
+const px = new Float32Array(N), py = new Float32Array(N);
+const vx = new Float32Array(N), vy = new Float32Array(N);
+const tx = new Float32Array(N), ty = new Float32Array(N);
+const hueOff = new Float32Array(N);
+const size = new Float32Array(N);
+for (let i = 0; i < N; i++) {
+  px[i] = Math.random() * window.innerWidth;
+  py[i] = Math.random() * window.innerHeight;
+  vx[i] = (Math.random() - 0.5) * 6;
+  vy[i] = (Math.random() - 0.5) * 6;
+  hueOff[i] = Math.random() * 70 - 35;
+  size[i] = 0.7 + Math.random() * 1.4;
+}
+
+// ── Cheap value-noise flow field ─────────────────────────────────
+function flowAngle(x, y, t) {
+  return Math.sin(x * 0.004 + t * 0.42) * 1.7
+       + Math.cos(y * 0.005 - t * 0.31) * 1.7
+       + Math.sin((x + y) * 0.002 + t * 0.2) * 2.1;
+}
+
+// ── Shape generators (return N target points) ────────────────────
+function samplePoints(draw, label) {
+  const oc = document.createElement('canvas');
+  const s = Math.min(W, H);
+  oc.width = W; oc.height = H;
+  const o = oc.getContext('2d');
+  o.fillStyle = '#fff';
+  draw(o, s);
+  const data = o.getImageData(0, 0, W, H).data;
+  const pts = [];
+  const step = 2;
+  for (let y = 0; y < H; y += step)
+    for (let x = 0; x < W; x += step)
+      if (data[(y * W + x) * 4 + 3] > 128) pts.push([x, y]);
+  const out = new Float32Array(N * 2);
+  for (let i = 0; i < N; i++) {
+    const p = pts.length ? pts[(Math.random() * pts.length) | 0] : [W/2, H/2];
+    out[i*2]   = p[0] + (Math.random() - 0.5) * 2;
+    out[i*2+1] = p[1] + (Math.random() - 0.5) * 2;
+  }
+  return { pts: out, label };
+}
+
+function textShape(txt) {
+  return samplePoints((o, s) => {
+    let fs = s * 0.34;
+    o.textAlign = 'center';
+    o.textBaseline = 'middle';
+    do {
+      o.font = `900 ${fs}px Arial, sans-serif`;
+      fs *= 0.94;
+    } while (o.measureText(txt).width > W * 0.9 && fs > 10);
+    o.fillText(txt, W / 2, H / 2);
+  }, txt);
+}
+
+function heartShape() {
+  const out = new Float32Array(N * 2);
+  const s = Math.min(W, H) * 0.026;
+  for (let i = 0; i < N; i++) {
+    const t = Math.random() * Math.PI * 2;
+    const r = 0.82 + Math.random() * 0.18; // filled-ish edge bias
+    const hx = 16 * Math.pow(Math.sin(t), 3);
+    const hy = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+    out[i*2]   = W / 2 + hx * s * r;
+    out[i*2+1] = H / 2 - hy * s * r + s;
+  }
+  return { pts: out, label: '♥' };
+}
+
+function galaxyShape() {
+  const out = new Float32Array(N * 2);
+  const R = Math.min(W, H) * 0.42;
+  const ARMS = 3;
+  for (let i = 0; i < N; i++) {
+    const arm = i % ARMS;
+    const d = Math.pow(Math.random(), 0.6);
+    const ang = arm * (Math.PI * 2 / ARMS) + d * 5.5 + (Math.random() - 0.5) * (0.7 - d * 0.4);
+    out[i*2]   = W / 2 + Math.cos(ang) * d * R;
+    out[i*2+1] = H / 2 + Math.sin(ang) * d * R * 0.85;
+  }
+  return { pts: out, label: 'galaxy' };
+}
+
+function ringShape() {
+  const out = new Float32Array(N * 2);
+  const R = Math.min(W, H) * 0.36;
+  for (let i = 0; i < N; i++) {
+    const a = (i / N) * Math.PI * 2;
+    const ring = i % 3;
+    const r = R * (0.55 + ring * 0.22) + (Math.random() - 0.5) * 6;
+    out[i*2]   = W / 2 + Math.cos(a * (ring + 1)) * r;
+    out[i*2+1] = H / 2 + Math.sin(a * (ring + 1)) * r;
+  }
+  return { pts: out, label: 'orbits' };
+}
+
+function spiralShape() {
+  const out = new Float32Array(N * 2);
+  const R = Math.min(W, H) * 0.44;
+  const PHI = Math.PI * (3 - Math.sqrt(5)); // golden angle
+  for (let i = 0; i < N; i++) {
+    const d = Math.sqrt(i / N) * R;
+    const a = i * PHI;
+    out[i*2]   = W / 2 + Math.cos(a) * d;
+    out[i*2+1] = H / 2 + Math.sin(a) * d;
+  }
+  return { pts: out, label: 'phyllotaxis' };
+}
+
+let shapes = [];
+function buildShapes() {
+  shapes = [
+    textShape('WOW'),
+    heartShape(),
+    galaxyShape(),
+    spiralShape(),
+    textShape('✦'),
+    ringShape(),
+  ];
 }
 resize();
 window.addEventListener('resize', resize);
 
-// ── PSO parameters ──────────────────────────────────────────────
-const N = 1000;
-const INERTIA   = 0.72;
-const C_PERSONAL = 0.8;
-const C_SOCIAL   = 1.4;
-const MAX_SPEED  = 6;
-const TRAIL      = 0.18;   // alpha of clear each frame (lower = longer trails)
+// ── State machine ────────────────────────────────────────────────
+let mode = 'free';            // free → morph → explode → morph...
+let modeT = 0;
+let shapeIdx = -1;
+let baseHue = 200;
 
-// ── Attractor targets ────────────────────────────────────────────
-let targets = Array.from({ length: 5 }, () => ({
-  x: Math.random() * window.innerWidth,
-  y: Math.random() * window.innerHeight,
-  vx: (Math.random() - 0.5) * 1.2,
-  vy: (Math.random() - 0.5) * 1.2,
-  angle: Math.random() * Math.PI * 2,
-  speed: 0.6 + Math.random() * 0.8,
-}));
-
-let mouse = { x: W / 2, y: H / 2, active: false };
-window.addEventListener('mousemove', e => { mouse.x = e.clientX; mouse.y = e.clientY; mouse.active = true; });
-window.addEventListener('touchmove', e => {
-  mouse.x = e.touches[0].clientX; mouse.y = e.touches[0].clientY; mouse.active = true;
-}, { passive: true });
-
-let scattered = false;
-window.addEventListener('click', () => { scattered = !scattered; });
-window.addEventListener('touchstart', () => { scattered = !scattered; }, { passive: true });
-
-// ── Particle pool ─────────────────────────────────────────────────
-const px  = new Float32Array(N);
-const py  = new Float32Array(N);
-const pvx = new Float32Array(N);
-const pvy = new Float32Array(N);
-const bx  = new Float32Array(N);  // personal best x
-const by  = new Float32Array(N);  // personal best y
-const bf  = new Float32Array(N);  // personal best fitness (dist² to global best)
-
-// Hue per particle for color variety
-const hue = new Float32Array(N);
-
-// Global best
-let gbx = W / 2, gby = H / 2;
-
-for (let i = 0; i < N; i++) {
-  px[i] = Math.random() * W;
-  py[i] = Math.random() * H;
-  pvx[i] = (Math.random() - 0.5) * 4;
-  pvy[i] = (Math.random() - 0.5) * 4;
-  bx[i] = px[i];
-  by[i] = py[i];
-  bf[i] = Infinity;
-  hue[i] = Math.random() * 360;
+function nextShape() {
+  shapeIdx = (shapeIdx + 1) % shapes.length;
+  const s = shapes[shapeIdx];
+  for (let i = 0; i < N; i++) { tx[i] = s.pts[i*2]; ty[i] = s.pts[i*2+1]; }
+  mode = 'morph';
+  modeT = 0;
+  baseHue = (baseHue + 47 + Math.random() * 60) % 360;
 }
 
-// ── Offscreen glow layer ──────────────────────────────────────────
-const glow = document.createElement('canvas');
-const gctx = glow.getContext('2d');
-function resizeGlow() { glow.width = W; glow.height = H; }
-resizeGlow();
-window.addEventListener('resize', resizeGlow);
-
-// ── Color helper ─────────────────────────────────────────────────
-function speedColor(i, speed, alpha) {
-  const t = Math.min(speed / MAX_SPEED, 1);
-  // slow = deep blue/violet, fast = cyan/white
-  const h = (hue[i] + t * 60) % 360;
-  const s = 80 + t * 20;
-  const l = 40 + t * 45;
-  return `hsla(${h|0},${s|0}%,${l|0}%,${alpha})`;
+function explode() {
+  mode = 'explode';
+  modeT = 0;
+  for (let i = 0; i < N; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const f = 4 + Math.random() * 9;
+    vx[i] += Math.cos(a) * f;
+    vy[i] += Math.sin(a) * f;
+  }
 }
 
-// ── Animation ────────────────────────────────────────────────────
+// ── Input ────────────────────────────────────────────────────────
+const pointer = { x: 0, y: 0, down: false, moved: false };
+function setP(e) {
+  const t = e.touches ? e.touches[0] : e;
+  pointer.x = t.clientX; pointer.y = t.clientY;
+}
+window.addEventListener('pointerdown', e => { setP(e); pointer.down = true; pointer.moved = false; });
+window.addEventListener('pointermove', e => {
+  if (pointer.down) {
+    const dx = e.clientX - pointer.x, dy = e.clientY - pointer.y;
+    if (dx*dx + dy*dy > 25) pointer.moved = true;
+  }
+  setP(e);
+});
+window.addEventListener('pointerup', () => {
+  pointer.down = false;
+  if (!pointer.moved) { explode(); setTimeout(nextShape, 500); }
+});
+
+// ── Render loop ──────────────────────────────────────────────────
 let frame = 0;
-let activeTarget = 0;
+setTimeout(nextShape, 2200);   // start free, then form first shape
 
 function tick() {
   frame++;
+  modeT++;
+  const t = frame * 0.01;
 
-  // Move floating targets
-  for (let t of targets) {
-    t.angle += 0.008;
-    t.x += Math.cos(t.angle) * t.speed;
-    t.y += Math.sin(t.angle * 1.3) * t.speed;
-    // Bounce
-    if (t.x < 0)  { t.x = 0;  t.vx *= -1; }
-    if (t.x > W)  { t.x = W;  t.vx *= -1; }
-    if (t.y < 0)  { t.y = 0;  t.vy *= -1; }
-    if (t.y > H)  { t.y = H;  t.vy *= -1; }
-  }
+  // auto-advance shapes
+  if (mode === 'morph' && modeT > MORPH_TIME) explode();
+  if (mode === 'explode' && modeT > EXPLODE_TIME) nextShape();
 
-  // Cycle dominant attractor slowly
-  if (frame % 180 === 0) activeTarget = (activeTarget + 1) % targets.length;
-
-  // Determine global best (attractor)
-  let gwx, gwy;
-  if (mouse.active) {
-    gwx = mouse.x;
-    gwy = mouse.y;
-  } else {
-    gwx = targets[activeTarget].x;
-    gwy = targets[activeTarget].y;
-  }
-
-  // Blend secondary targets into global best position
-  for (let t = 0; t < targets.length; t++) {
-    if (t === activeTarget) continue;
-    const w = 0.08;
-    gwx += targets[t].x * w;
-    gwy += targets[t].y * w;
-  }
-
-  // ── Fade trail ────────────────────────────────────────────────
-  ctx.fillStyle = `rgba(0,0,0,${TRAIL})`;
+  // trail fade (slightly blue-tinted black for depth)
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.fillStyle = 'rgba(2,2,8,0.22)';
   ctx.fillRect(0, 0, W, H);
 
-  // ── Update particles ──────────────────────────────────────────
+  // additive glow for particles
+  ctx.globalCompositeOperation = 'lighter';
+
+  const hueDrift = Math.sin(t * 0.7) * 25;
+
   for (let i = 0; i < N; i++) {
-    const r1x = Math.random(), r1y = Math.random();
-    const r2x = Math.random(), r2y = Math.random();
-
-    if (scattered) {
-      // Scatter: flee from center
-      const cx = W / 2, cy = H / 2;
-      const dx = px[i] - cx, dy = py[i] - cy;
-      const d = Math.sqrt(dx*dx + dy*dy) + 1;
-      pvx[i] += (dx / d) * 0.5;
-      pvy[i] += (dy / d) * 0.5;
+    if (mode === 'morph') {
+      // spring toward target + swirl
+      const dx = tx[i] - px[i], dy = ty[i] - py[i];
+      const d = Math.sqrt(dx*dx + dy*dy) + 0.001;
+      const pull = Math.min(d * 0.012, 0.9);
+      vx[i] = vx[i] * 0.86 + dx / d * pull * d * 0.09 + (-dy / d) * 0.25 * Math.min(d * 0.02, 1);
+      vy[i] = vy[i] * 0.86 + dy / d * pull * d * 0.09 + ( dx / d) * 0.25 * Math.min(d * 0.02, 1);
+      // settle shimmer
+      if (d < 4) {
+        vx[i] += (Math.random() - 0.5) * 0.35;
+        vy[i] += (Math.random() - 0.5) * 0.35;
+      }
     } else {
-      // PSO velocity update
-      pvx[i] = INERTIA * pvx[i]
-             + C_PERSONAL * r1x * (bx[i] - px[i])
-             + C_SOCIAL   * r2x * (gwx   - px[i]);
-      pvy[i] = INERTIA * pvy[i]
-             + C_PERSONAL * r1y * (by[i] - py[i])
-             + C_SOCIAL   * r2y * (gwy   - py[i]);
+      // free / explode: curl-noise flow field
+      const a = flowAngle(px[i], py[i], t);
+      vx[i] = vx[i] * 0.94 + Math.cos(a) * 0.35;
+      vy[i] = vy[i] * 0.94 + Math.sin(a) * 0.35;
     }
 
-    // Speed cap
-    const spd = Math.sqrt(pvx[i]*pvx[i] + pvy[i]*pvy[i]);
-    if (spd > MAX_SPEED) {
-      pvx[i] = (pvx[i] / spd) * MAX_SPEED;
-      pvy[i] = (pvy[i] / spd) * MAX_SPEED;
+    // pointer drag: strong attractor with orbital swirl
+    if (pointer.down && pointer.moved) {
+      const dx = pointer.x - px[i], dy = pointer.y - py[i];
+      const d2 = dx*dx + dy*dy + 400;
+      const f = 42000 / d2;
+      const d = Math.sqrt(d2);
+      vx[i] += (dx / d) * Math.min(f, 1.6) - (dy / d) * Math.min(f, 1.6) * 0.6;
+      vy[i] += (dy / d) * Math.min(f, 1.6) + (dx / d) * Math.min(f, 1.6) * 0.6;
     }
 
-    px[i] += pvx[i];
-    py[i] += pvy[i];
+    // speed cap
+    const sp2 = vx[i]*vx[i] + vy[i]*vy[i];
+    if (sp2 > 144) { const s = 12 / Math.sqrt(sp2); vx[i] *= s; vy[i] *= s; }
 
-    // Wrap around edges
-    if (px[i] < 0)  px[i] += W;
-    if (px[i] > W)  px[i] -= W;
-    if (py[i] < 0)  py[i] += H;
-    if (py[i] > H)  py[i] -= H;
+    px[i] += vx[i];
+    py[i] += vy[i];
 
-    // Update personal best
-    const fd = (px[i]-gwx)**2 + (py[i]-gwy)**2;
-    if (fd < bf[i]) { bf[i] = fd; bx[i] = px[i]; by[i] = py[i]; }
+    // soft wrap
+    if (px[i] < -20) px[i] = W + 20; else if (px[i] > W + 20) px[i] = -20;
+    if (py[i] < -20) py[i] = H + 20; else if (py[i] > H + 20) py[i] = -20;
 
-    // ── Draw particle ─────────────────────────────────────────
-    const s = spd;
-    const alpha = 0.55 + Math.min(s / MAX_SPEED, 1) * 0.45;
-    const radius = 1 + (s / MAX_SPEED) * 1.5;
+    // draw: speed → brightness, additive blend does the glow
+    const sp = Math.sqrt(sp2);
+    const b = Math.min(sp / 12, 1);
+    const h = (baseHue + hueOff[i] + hueDrift + b * 40) % 360;
+    const r = size[i] * (0.8 + b * 1.6);
 
+    ctx.fillStyle = `hsla(${h|0},${(85 + b*15)|0}%,${(52 + b*30)|0}%,${0.35 + b*0.5})`;
     ctx.beginPath();
-    ctx.arc(px[i], py[i], radius, 0, 6.2832);
-    ctx.fillStyle = speedColor(i, s, alpha);
+    ctx.arc(px[i], py[i], r, 0, 6.2832);
     ctx.fill();
+
+    // bright core on fast particles
+    if (b > 0.55) {
+      ctx.fillStyle = `hsla(${h|0},100%,90%,${b * 0.5})`;
+      ctx.beginPath();
+      ctx.arc(px[i], py[i], r * 0.45, 0, 6.2832);
+      ctx.fill();
+    }
   }
 
-  // ── Glow layer (bloom) ────────────────────────────────────────
-  // Draw a blurred copy of the canvas to create bloom
-  if (frame % 2 === 0) {  // every other frame for performance
-    gctx.clearRect(0, 0, W, H);
-    gctx.drawImage(canvas, 0, 0);
-
-    ctx.save();
-    ctx.filter = 'blur(6px)';
-    ctx.globalCompositeOperation = 'screen';
-    ctx.globalAlpha = 0.25;
-    ctx.drawImage(glow, 0, 0);
-    ctx.restore();
-  }
-
-  // ── Attractor rings ───────────────────────────────────────────
-  for (let ti = 0; ti < targets.length; ti++) {
-    const t = targets[ti];
-    const isMain = ti === activeTarget && !mouse.active;
-    const pulse = 0.5 + 0.5 * Math.sin(frame * 0.06 + ti);
+  // connection lines while a shape is held (sample sparsely)
+  if (mode === 'morph' && modeT > 60) {
+    ctx.strokeStyle = `hsla(${baseHue|0},90%,65%,0.05)`;
+    ctx.lineWidth = 0.6;
     ctx.beginPath();
-    ctx.arc(t.x, t.y, isMain ? 6 + pulse * 4 : 3, 0, 6.2832);
-    ctx.strokeStyle = isMain
-      ? `hsla(180,100%,70%,${0.4 + pulse * 0.5})`
-      : `hsla(280,80%,70%,0.2)`;
-    ctx.lineWidth = isMain ? 1.5 : 1;
-    ctx.stroke();
-  }
-
-  // Mouse attractor ring
-  if (mouse.active) {
-    const pulse = 0.5 + 0.5 * Math.sin(frame * 0.1);
-    ctx.beginPath();
-    ctx.arc(mouse.x, mouse.y, 8 + pulse * 6, 0, 6.2832);
-    ctx.strokeStyle = `hsla(60,100%,80%,${0.3 + pulse * 0.5})`;
-    ctx.lineWidth = 1.5;
+    for (let i = 0; i < N; i += 7) {
+      const j = (i + 13) % N;
+      const dx = px[i] - px[j], dy = py[i] - py[j];
+      if (dx*dx + dy*dy < 3600) { ctx.moveTo(px[i], py[i]); ctx.lineTo(px[j], py[j]); }
+    }
     ctx.stroke();
   }
 
   requestAnimationFrame(tick);
 }
-
 tick();
+
+// fade the hint after a while
+setTimeout(() => { document.getElementById('info').style.opacity = 0; }, 9000);
 </script>
 </body>
 </html>
